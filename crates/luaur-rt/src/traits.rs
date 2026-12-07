@@ -83,6 +83,33 @@ pub trait FromLua: Sized {
 pub trait IntoLuaMulti: Sized {
     /// Perform the conversion.
     fn into_lua_multi(self, lua: &Lua) -> Result<MultiValue>;
+
+    /// Internal: push the converted values straight onto the Lua stack,
+    /// returning how many slots were pushed. Checks stack capacity before
+    /// pushing; on `Err` the caller restores the stack top.
+    #[doc(hidden)]
+    #[inline]
+    unsafe fn push_into_stack_multi(self, lua: &Lua) -> Result<c_int> {
+        let state = lua.state();
+        let top = unsafe { lua_gettop(state) };
+        let values = self.into_lua_multi(lua);
+        unsafe { lua_settop(state, top) };
+        let values = values?;
+        let n = c_int::try_from(values.len()).map_err(|_| {
+            crate::error::Error::RuntimeError(
+                "stack overflow: too many arguments to push".to_string(),
+            )
+        })?;
+        if unsafe { crate::sys::lua_checkstack(state, n.max(1)) } == 0 {
+            return Err(crate::error::Error::RuntimeError(
+                "stack overflow: too many arguments to push".to_string(),
+            ));
+        }
+        for v in values.iter() {
+            lua.push_value(v)?;
+        }
+        Ok(n)
+    }
 }
 
 /// Convert a sequence of Lua values into a Rust value.
@@ -114,6 +141,17 @@ impl<T: IntoLua> IntoLuaMulti for T {
         let mut m = MultiValue::with_capacity(1);
         m.push_back(self.into_lua(lua)?);
         Ok(m)
+    }
+
+    #[inline]
+    unsafe fn push_into_stack_multi(self, lua: &Lua) -> Result<c_int> {
+        if unsafe { crate::sys::lua_checkstack(lua.state(), 1) } == 0 {
+            return Err(crate::error::Error::RuntimeError(
+                "stack overflow: too many arguments to push".to_string(),
+            ));
+        }
+        unsafe { self.push_into_stack(lua)? };
+        Ok(1)
     }
 }
 

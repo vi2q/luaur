@@ -42,24 +42,24 @@ impl Function {
     pub fn call<R: FromLuaMulti>(&self, args: impl IntoLuaMulti) -> Result<R> {
         let lua = self.lua();
         let state = lua.state();
-        let args: MultiValue = args.into_lua_multi(&lua)?;
 
         unsafe {
             let base = lua_gettop(state);
-            let nargs = args.len() as c_int;
-            // Guard against pushing more values than the Lua stack can hold:
-            // an unprotected overflow would abort the VM. We need room for the
-            // function + all arguments (+1 slack for the call machinery).
-            if lua_checkstack(state, nargs.saturating_add(2)) == 0 {
+            if lua_checkstack(state, 2) == 0 {
                 return Err(crate::error::Error::RuntimeError(
                     "stack overflow: too many arguments to function call".to_string(),
                 ));
             }
-            // Push the function, then the arguments.
+            // Push the function, then push arguments straight onto the stack
+            // without allocating an intermediate `MultiValue`.
             self.reference.push();
-            for v in args.iter() {
-                lua.push_value(v)?;
-            }
+            let nargs = match args.push_into_stack_multi(&lua) {
+                Ok(n) => n,
+                Err(error) => {
+                    lua_settop(state, base);
+                    return Err(error);
+                }
+            };
             // LUA_MULTRET == -1: keep every result.
             let status = lua_pcall(state, nargs, -1, 0);
             if status != 0 {

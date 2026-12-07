@@ -136,3 +136,86 @@ fn test_interrupt_removal() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_interrupt_reentrant_remove_and_replace_drop_cleanly() -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let lua = Lua::new();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let first_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits = Arc::new(AtomicUsize::new(0));
+
+    let d1 = DropCounter(dropped.clone());
+    let d2_ref = dropped.clone();
+    let h1 = first_hits.clone();
+    let h2 = second_hits.clone();
+    lua.set_interrupt(move |lua| {
+        let _keep = &d1;
+        h1.fetch_add(1, Ordering::SeqCst);
+        let d2 = DropCounter(d2_ref.clone());
+        let h2_inner = h2.clone();
+        lua.set_interrupt(move |lua| {
+            let _keep = &d2;
+            h2_inner.fetch_add(1, Ordering::SeqCst);
+            lua.remove_interrupt();
+            Ok(VmState::Continue)
+        });
+        Ok(VmState::Continue)
+    });
+
+    lua.load("local s = 0; for i = 1, 20 do s += i end")
+        .exec()?;
+    assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[test]
+fn test_interrupt_runs_on_coroutine_thread() -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    let lua = Lua::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    lua.set_interrupt(move |_| {
+        h.fetch_add(1, Ordering::SeqCst);
+        Ok(VmState::Continue)
+    });
+    let f = lua
+        .load("return function() local s = 0; for i = 1, 10 do s += i end; return s end")
+        .eval::<luaur_rt::Function>()?;
+    let thread = lua.create_thread(f)?;
+    let sum: i64 = thread.resume(())?;
+    assert_eq!(sum, 55);
+    assert!(hits.load(Ordering::SeqCst) >= 10);
+    Ok(())
+}
+
+#[cfg(feature = "send")]
+#[test]
+fn test_interrupt_survives_thread_move() -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+    let lua = Lua::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    lua.set_interrupt(move |_| {
+        h.fetch_add(1, Ordering::SeqCst);
+        Ok(VmState::Continue)
+    });
+    std::thread::spawn(move || {
+        lua.load("local s = 0; for i = 1, 10 do s += i end")
+            .exec()
+            .unwrap();
+    })
+    .join()
+    .unwrap();
+    assert!(hits.load(Ordering::SeqCst) >= 10);
+    Ok(())
+}

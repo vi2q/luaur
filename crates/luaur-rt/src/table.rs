@@ -90,7 +90,7 @@ impl Table {
         let state = lua.state();
         // The table and key, then the gettable closure below them.
         ensure_stack(state, 3)?;
-        let value = unsafe {
+        unsafe {
             let top = lua_gettop(state);
             self.reference.push(); // table
             if let Err(error) = key.push_into_stack(&lua) {
@@ -101,11 +101,10 @@ impl Table {
             if status != 0 {
                 return Err(lua.pop_error(status));
             }
-            let v = lua.value_from_stack(-1)?;
-            lua_pop(state, 1); // pop the result value
-            v
-        };
-        V::from_lua(value, &lua)
+            let out = V::from_stack(top + 1, &lua);
+            lua_settop(state, top);
+            out
+        }
     }
 
     /// Whether `table[key]` is non-nil.
@@ -204,9 +203,34 @@ impl Table {
         &self,
         mut f: impl FnMut(K, V) -> Result<()>,
     ) -> Result<()> {
-        for pair in self.pairs::<K, V>() {
-            let (k, v) = pair?;
-            f(k, v)?;
+        struct StackGuard {
+            state: *mut lua_State,
+            top: c_int,
+        }
+        impl Drop for StackGuard {
+            fn drop(&mut self) {
+                unsafe { lua_settop(self.state, self.top) };
+            }
+        }
+        let lua = self.lua();
+        let state = lua.state();
+        ensure_stack(state, 4)?;
+        unsafe {
+            let base = lua_gettop(state);
+            let _guard = StackGuard { state, top: base };
+            let table_idx = base + 1;
+            self.reference.push(); // [table]
+            lua_pushnil(state); // [table, nil]
+            while lua_next(state, table_idx) != 0 {
+                // [table, key, value]
+                let k = K::from_stack(base + 2, &lua)?;
+                let v = V::from_stack(base + 3, &lua)?;
+                // Pop value before invoking `f`, leaving the cursor key on top.
+                lua_settop(state, base + 2);
+                f(k, v)?;
+                lua_settop(state, base + 2);
+                ensure_stack(state, 2)?;
+            }
         }
         Ok(())
     }
@@ -214,8 +238,39 @@ impl Table {
     /// Call `f` for each value in the sequence part. Mirrors
     /// `mlua::Table::for_each_value`.
     pub fn for_each_value<V: FromLua>(&self, mut f: impl FnMut(V) -> Result<()>) -> Result<()> {
-        for v in self.sequence_values::<V>() {
-            f(v?)?;
+        struct StackGuard {
+            state: *mut lua_State,
+            top: c_int,
+        }
+        impl Drop for StackGuard {
+            fn drop(&mut self) {
+                unsafe { lua_settop(self.state, self.top) };
+            }
+        }
+        let lua = self.lua();
+        let state = lua.state();
+        ensure_stack(state, 3)?;
+        unsafe {
+            let base = lua_gettop(state);
+            let _guard = StackGuard { state, top: base };
+            let table_idx = base + 1;
+            self.reference.push(); // [table]
+            let mut index: c_int = 1;
+            loop {
+                crate::sys::lua_rawgeti(state, table_idx, index);
+                if lua_type(state, base + 2) == ttype::NIL {
+                    break;
+                }
+                let v = V::from_stack(base + 2, &lua)?;
+                lua_settop(state, table_idx);
+                f(v)?;
+                lua_settop(state, table_idx);
+                ensure_stack(state, 2)?;
+                let Some(next) = index.checked_add(1) else {
+                    break;
+                };
+                index = next;
+            }
         }
         Ok(())
     }
@@ -255,7 +310,7 @@ impl Table {
         let lua = self.lua();
         let state = lua.state();
         ensure_stack(state, 3)?;
-        let value = unsafe {
+        unsafe {
             let top = lua_gettop(state);
             self.reference.push(); // table
             if let Err(error) = key.push_into_stack(&lua) {
@@ -263,11 +318,10 @@ impl Table {
                 return Err(error);
             }
             lua_rawget(state, -2); // replaces key with value
-            let v = lua.value_from_stack(-1)?;
-            lua_pop(state, 2); // pop value + table
-            v
-        };
-        V::from_lua(value, &lua)
+            let out = V::from_stack(top + 2, &lua);
+            lua_settop(state, top);
+            out
+        }
     }
 
     /// Append `value` at position `#table + 1` using raw access.

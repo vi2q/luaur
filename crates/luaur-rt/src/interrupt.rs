@@ -6,10 +6,12 @@
 //! continue or to **yield** the current coroutine.
 //!
 //! luaur's `lua_callbacks().interrupt` is a plain C function pointer, so we
-//! install a fixed trampoline ([`interrupt_trampoline`]) and keep the Rust
-//! closure in a thread-local keyed by the VM's *global* pointer (shared by all
-//! threads of one `Lua`). The trampoline looks up the closure, runs it with a
-//! borrowed [`Lua`], and:
+//! install a fixed trampoline ([`interrupt_trampoline`]) and store the
+//! reference-counted closure directly in `lua_callbacks().userdata` (on the
+//! same `global_State.cb` cache line Luau already loads at safepoints, and
+//! portable across thread moves under `send`). The trampoline bumps the strong
+//! count so re-entrant `set_interrupt` / `remove_interrupt` calls from inside
+//! the hook stay sound, runs it with a borrowed [`Lua`], and:
 //!
 //! * `Ok(VmState::Continue)`  — returns normally; the VM keeps executing.
 //! * `Ok(VmState::Yield)`     — calls `lua_break`, which sets the running
@@ -17,11 +19,12 @@
 //!   yieldable point; ignored otherwise, exactly like upstream Luau).
 //! * `Err(e)`                 — raises `e` as a Lua error via `lua_error`.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::{Error, Result};
 use crate::state::Lua;
+use crate::sync::XRc;
 use crate::sys::*;
 
 /// The action an interrupt callback asks the VM to take. Mirrors
@@ -34,19 +37,43 @@ pub enum VmState {
     Yield,
 }
 
+#[cfg(feature = "send")]
+type InterruptFn = Box<dyn Fn(&Lua) -> Result<VmState> + Send + 'static>;
+#[cfg(not(feature = "send"))]
 type InterruptFn = Box<dyn Fn(&Lua) -> Result<VmState> + 'static>;
 
-thread_local! {
-    /// Per-VM interrupt closure, keyed by the `global_State` pointer (stable for
-    /// the lifetime of the VM and shared by all of its threads).
-    static INTERRUPTS: RefCell<HashMap<*mut core::ffi::c_void, InterruptFn>> =
-        RefCell::new(HashMap::new());
+struct InterruptSlot {
+    callback: InterruptFn,
 }
 
-/// The `global_State` pointer for `state` — the per-VM key shared by all
-/// threads of one `Lua`.
-unsafe fn vm_key(state: *mut lua_State) -> *mut core::ffi::c_void {
-    unsafe { (*state).global as *mut core::ffi::c_void }
+#[cfg(test)]
+static LIVE_INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+impl Drop for InterruptSlot {
+    fn drop(&mut self) {
+        LIVE_INTERRUPTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+unsafe fn replace_slot(state: *mut lua_State, next: Option<XRc<InterruptSlot>>) {
+    unsafe {
+        let cb = lua_callbacks(state);
+        let prev = (*cb).userdata as *const InterruptSlot;
+        match next {
+            Some(slot) => {
+                (*cb).userdata = XRc::into_raw(slot) as *mut core::ffi::c_void;
+                (*cb).interrupt = Some(interrupt_trampoline);
+            }
+            None => {
+                (*cb).interrupt = None;
+                (*cb).userdata = core::ptr::null_mut();
+            }
+        }
+        if !prev.is_null() {
+            drop(XRc::from_raw(prev));
+        }
+    }
 }
 
 impl Lua {
@@ -58,41 +85,25 @@ impl Lua {
     where
         F: Fn(&Lua) -> Result<VmState> + crate::sync::MaybeSend + 'static,
     {
-        let state = self.state();
-        unsafe {
-            let key = vm_key(state);
-            INTERRUPTS.with(|m| {
-                m.borrow_mut().insert(key, Box::new(callback));
-            });
-            let cb = lua_callbacks(state);
-            (*cb).interrupt = Some(interrupt_trampoline);
-        }
+        #[cfg(test)]
+        LIVE_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+        let slot = XRc::new(InterruptSlot {
+            callback: Box::new(callback),
+        });
+        unsafe { replace_slot(self.state(), Some(slot)) };
     }
 
     /// Remove a previously installed interrupt callback. Mirrors
     /// `mlua::Lua::remove_interrupt`.
     pub fn remove_interrupt(&self) {
-        let state = self.state();
-        unsafe {
-            let key = vm_key(state);
-            INTERRUPTS.with(|m| {
-                m.borrow_mut().remove(&key);
-            });
-            let cb = lua_callbacks(state);
-            (*cb).interrupt = None;
-        }
+        unsafe { replace_slot(self.state(), None) };
     }
 }
 
 /// Drop this VM's interrupt closure. Called from `LuaInner::drop` so the closure
-/// (and anything it captured) is released and the per-VM map entry does not leak
-/// one slot per state created. (If a closure captured Lua handles it would pin
-/// the VM and this never runs — but the common case captures non-Lua state.)
+/// (and anything it captured) is released when the owning `Lua` drops.
 pub(crate) fn clear_interrupt(state: *mut lua_State) {
-    let key = unsafe { vm_key(state) };
-    INTERRUPTS.with(|m| {
-        m.borrow_mut().remove(&key);
-    });
+    unsafe { replace_slot(state, None) };
 }
 
 /// The fixed C trampoline installed as `lua_callbacks().interrupt`.
@@ -113,21 +124,19 @@ unsafe fn interrupt_trampoline_inner(state: *mut lua_State, gc: c_int) -> bool {
         // GC step interrupt — not surfaced to the user callback.
         return false;
     }
-    let key = unsafe { vm_key(state) };
-    // Take the closure out of the map for the duration of the call so a
-    // re-entrant `set_interrupt` from inside the callback can't alias the
-    // borrow. Put it back afterwards (unless the callback replaced it).
-    let cb = INTERRUPTS.with(|m| m.borrow_mut().remove(&key));
-    let Some(cb) = cb else { return false };
+    let ptr = unsafe { (*lua_callbacks(state)).userdata as *const InterruptSlot };
+    if ptr.is_null() {
+        return false;
+    }
+    // Hold our own strong reference across the call so re-entrant
+    // `set_interrupt` / `remove_interrupt` cannot free the running closure.
+    let slot = unsafe {
+        XRc::increment_strong_count(ptr);
+        XRc::from_raw(ptr)
+    };
 
-    let lua = unsafe { Lua::from_borrowed(state) };
-    let result = cb(&lua);
-
-    // Restore the closure if the callback didn't install a new one.
-    INTERRUPTS.with(|m| {
-        let mut map = m.borrow_mut();
-        map.entry(key).or_insert(cb);
-    });
+    let result = unsafe { Lua::with_borrowed(state, |lua| (slot.callback)(lua)) };
+    drop(slot);
 
     match result {
         Ok(VmState::Continue) => false,
@@ -171,5 +180,5 @@ unsafe fn push_error(state: *mut lua_State, e: &Error) {
 
 #[cfg(test)]
 pub(crate) fn interrupts_len() -> usize {
-    INTERRUPTS.with(|m| m.borrow().len())
+    LIVE_INTERRUPTS.load(Ordering::Relaxed)
 }

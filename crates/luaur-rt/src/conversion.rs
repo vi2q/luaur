@@ -42,10 +42,20 @@ impl IntoLuaMulti for () {
     fn into_lua_multi(self, _lua: &Lua) -> Result<MultiValue> {
         Ok(MultiValue::new())
     }
+
+    #[inline]
+    unsafe fn push_into_stack_multi(self, _lua: &Lua) -> Result<c_int> {
+        Ok(0)
+    }
 }
 
 impl FromLuaMulti for () {
     fn from_lua_multi(_values: MultiValue, _lua: &Lua) -> Result<Self> {
+        Ok(())
+    }
+
+    #[inline]
+    unsafe fn from_stack_multi(_base: c_int, _nvals: c_int, _lua: &Lua) -> Result<Self> {
         Ok(())
     }
 }
@@ -366,6 +376,30 @@ impl FromLua for String {
             }),
         }
     }
+
+    #[inline]
+    unsafe fn from_stack(idx: c_int, lua: &Lua) -> Result<Self> {
+        let state = lua.state();
+        // Check tag first so `lua_tolstring` never converts a number slot in place
+        // (which would corrupt an active `lua_next` cursor key).
+        if unsafe { crate::sys::lua_type(state, idx) } == crate::sys::ttype::STRING {
+            let mut len: usize = 0;
+            let ptr = unsafe { crate::sys::lua_tolstring(state, idx, &mut len) };
+            let bytes = if ptr.is_null() || len == 0 {
+                &[]
+            } else {
+                unsafe { core::slice::from_raw_parts(ptr as *const u8, len) }
+            };
+            return core::str::from_utf8(bytes).map(str::to_owned).map_err(|e| {
+                Error::FromLuaConversionError {
+                    from: "string",
+                    to: "String".to_string(),
+                    message: Some(format!("invalid UTF-8: {e}")),
+                }
+            });
+        }
+        Self::from_lua(lua.value_from_stack(idx)?, lua)
+    }
 }
 
 impl IntoLua for LuaString {
@@ -403,11 +437,23 @@ impl IntoLua for Table {
     fn into_lua(self, _lua: &Lua) -> Result<Value> {
         Ok(Value::Table(self))
     }
+
+    #[inline]
+    unsafe fn push_into_stack(self, _lua: &Lua) -> Result<()> {
+        self.reference.push();
+        Ok(())
+    }
 }
 
 impl IntoLua for &Table {
     fn into_lua(self, _lua: &Lua) -> Result<Value> {
         Ok(Value::Table(self.clone()))
+    }
+
+    #[inline]
+    unsafe fn push_into_stack(self, _lua: &Lua) -> Result<()> {
+        self.reference.push();
+        Ok(())
     }
 }
 
@@ -906,6 +952,22 @@ impl<T: IntoLua> IntoLuaMulti for Variadic<T> {
         }
         Ok(m)
     }
+
+    unsafe fn push_into_stack_multi(self, lua: &Lua) -> Result<c_int> {
+        let vec: Vec<T> = self.into();
+        let n = c_int::try_from(vec.len()).map_err(|_| {
+            Error::RuntimeError("stack overflow: too many arguments to push".to_string())
+        })?;
+        if n > 0 && unsafe { crate::sys::lua_checkstack(lua.state(), n) } == 0 {
+            return Err(Error::RuntimeError(
+                "stack overflow: too many arguments to push".to_string(),
+            ));
+        }
+        for item in vec {
+            unsafe { item.push_into_stack(lua)? };
+        }
+        Ok(n)
+    }
 }
 
 impl<T: FromLua> FromLuaMulti for Variadic<T> {
@@ -973,6 +1035,25 @@ impl<T: IntoLuaMulti, E: IntoLua> IntoLuaMulti for std::result::Result<T, E> {
             }
         }
     }
+
+    unsafe fn push_into_stack_multi(self, lua: &Lua) -> Result<c_int> {
+        match self {
+            Ok(v) => unsafe { v.push_into_stack_multi(lua) },
+            Err(e) => {
+                let state = lua.state();
+                if unsafe { crate::sys::lua_checkstack(state, 2) } == 0 {
+                    return Err(Error::RuntimeError(
+                        "stack overflow: too many arguments to push".to_string(),
+                    ));
+                }
+                unsafe {
+                    crate::sys::lua_pushnil(state);
+                    e.push_into_stack(lua)?;
+                }
+                Ok(2)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -982,6 +1063,21 @@ impl<T: IntoLuaMulti, E: IntoLua> IntoLuaMulti for std::result::Result<T, E> {
 impl IntoLuaMulti for MultiValue {
     fn into_lua_multi(self, _lua: &Lua) -> Result<MultiValue> {
         Ok(self)
+    }
+
+    unsafe fn push_into_stack_multi(self, lua: &Lua) -> Result<c_int> {
+        let n = c_int::try_from(self.len()).map_err(|_| {
+            Error::RuntimeError("stack overflow: too many arguments to push".to_string())
+        })?;
+        if n > 0 && unsafe { crate::sys::lua_checkstack(lua.state(), n) } == 0 {
+            return Err(Error::RuntimeError(
+                "stack overflow: too many arguments to push".to_string(),
+            ));
+        }
+        for v in self.iter() {
+            lua.push_value(v)?;
+        }
+        Ok(n)
     }
 }
 
@@ -1010,6 +1106,17 @@ macro_rules! impl_tuple_into {
                 for v in $first.into_lua_multi(lua)? { m.push_back(v); }
                 $( for v in $rest.into_lua_multi(lua)? { m.push_back(v); } )*
                 Ok(m)
+            }
+
+            #[inline]
+            #[allow(unused_mut)]
+            unsafe fn push_into_stack_multi(self, lua: &Lua) -> Result<c_int> {
+                let ($first, $($rest,)*) = self;
+                let mut total = unsafe { $first.push_into_stack_multi(lua)? };
+                $( total = total.checked_add(unsafe { $rest.push_into_stack_multi(lua)? }).ok_or_else(|| {
+                    Error::RuntimeError("stack overflow: too many arguments to push".to_string())
+                })?; )*
+                Ok(total)
             }
         }
     };

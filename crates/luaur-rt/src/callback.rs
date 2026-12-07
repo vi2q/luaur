@@ -189,6 +189,97 @@ unsafe extern "C" fn callback_dtor(ptr: *mut c_void) {
     }
 }
 
+#[cfg(feature = "send")]
+pub(crate) type StackCallback = Box<dyn Fn(&Lua, c_int) -> Result<c_int> + Send>;
+
+#[cfg(not(feature = "send"))]
+pub(crate) type StackCallback = Box<dyn Fn(&Lua, c_int) -> Result<c_int>>;
+
+unsafe extern "C" fn stack_callback_dtor(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        let bc = ptr as *mut StackCallback;
+        unsafe { core::ptr::drop_in_place(bc) };
+    }
+}
+
+unsafe fn stack_trampoline(state: *mut lua_State) -> c_int {
+    match unsafe { stack_trampoline_inner(state) } {
+        Ok(n) => n,
+        Err(()) => unsafe { lua_error(state) },
+    }
+}
+
+unsafe fn stack_trampoline_inner(state: *mut lua_State) -> core::result::Result<c_int, ()> {
+    unsafe {
+        let ud = lua_touserdata(state, lua_upvalueindex(1));
+        if ud.is_null() {
+            push_lua_error_string(state, "luaur-rt: missing callback upvalue");
+            return Err(());
+        }
+        let callback = &*(ud as *const StackCallback);
+        let nargs = lua_gettop(state);
+        Lua::with_borrowed(state, |lua| {
+            #[cfg(not(all(target_arch = "wasm32", panic = "abort")))]
+            let outcome: std::thread::Result<Result<c_int>> =
+                catch_unwind(AssertUnwindSafe(|| callback(lua, nargs)));
+            #[cfg(all(target_arch = "wasm32", panic = "abort"))]
+            let outcome: core::result::Result<Result<c_int>, ()> = Ok(callback(lua, nargs));
+
+            match outcome {
+                Ok(Ok(n)) => Ok(n),
+                Ok(Err(err)) => {
+                    lua_settop(state, nargs);
+                    let _ = lua_checkstack(state, 1);
+                    if is_structured(&err) {
+                        push_structured_error(state, err);
+                    } else {
+                        push_lua_error_string(state, &err.to_string());
+                    }
+                    Err(())
+                }
+                #[cfg(not(all(target_arch = "wasm32", panic = "abort")))]
+                Err(panic_payload) => {
+                    lua_settop(state, nargs);
+                    let _ = lua_checkstack(state, 1);
+                    let msg = panic_message(&panic_payload);
+                    push_lua_error_string(state, &format!("rust panic: {msg}"));
+                    Err(())
+                }
+                #[cfg(all(target_arch = "wasm32", panic = "abort"))]
+                Err(()) => Err(()),
+            }
+        })
+    }
+}
+
+pub(crate) fn create_stack_callback_function(
+    lua: &Lua,
+    callback: StackCallback,
+) -> Result<Function> {
+    let state = lua.state();
+    unsafe {
+        let storage = lua_newuserdatadtor(
+            state,
+            core::mem::size_of::<StackCallback>(),
+            Some(stack_callback_dtor),
+        );
+        if storage.is_null() {
+            return Err(Error::runtime(
+                "luaur-rt: failed to allocate callback userdata",
+            ));
+        }
+        core::ptr::write(storage as *mut StackCallback, callback);
+        lua_pushcclosurek(
+            state,
+            Some(stack_trampoline),
+            c"luaur-rt-callback".as_ptr(),
+            1,
+            None,
+        );
+        Ok(Function::from_ref(lua.pop_ref()))
+    }
+}
+
 /// The one C trampoline shared by every `create_function` closure.
 ///
 /// Error paths push the Lua error value inside `trampoline_inner` and return
@@ -211,61 +302,61 @@ unsafe fn trampoline_inner(state: *mut lua_State) -> core::result::Result<c_int,
         }
         let callback = &*(ud as *const BoxedCallback);
 
-        // 2. Build a borrowed Lua handle for the calling thread (must NOT close it).
-        let lua = Lua::from_borrowed(state);
-
-        // 3. Pull the arguments off the stack into a MultiValue. They occupy
-        //    stack indices 1..=nargs.
-        let nargs = lua_gettop(state);
-        let args = match collect_args(&lua, nargs) {
-            Ok(a) => a,
-            Err(e) => {
-                push_lua_error_string(state, &e.to_string());
-                return Err(());
-            }
-        };
-
-        // 4. Run the user closure inside catch_unwind when unwinding is enabled
-        //    so a user `panic!` never becomes a nested panic when we then call
-        //    lua_error. Under wasm32 + panic=abort, catch_unwind is a no-op.
-        #[cfg(not(all(target_arch = "wasm32", panic = "abort")))]
-        let outcome: std::thread::Result<Result<MultiValue>> =
-            catch_unwind(AssertUnwindSafe(|| callback(&lua, args)));
-        #[cfg(all(target_arch = "wasm32", panic = "abort"))]
-        let outcome: core::result::Result<Result<MultiValue>, ()> = Ok(callback(&lua, args));
-
-        match outcome {
-            Ok(Ok(results)) => {
-                let n = results.len() as c_int;
-                if lua_checkstack(state, n.max(1)) == 0 {
-                    push_lua_error_string(state, "too many results to return to Lua");
+        // 2. Borrow a non-owning Lua handle for the calling thread (cached for main).
+        Lua::with_borrowed(state, |lua| {
+            // 3. Pull the arguments off the stack into a MultiValue. They occupy
+            //    stack indices 1..=nargs.
+            let nargs = lua_gettop(state);
+            let args = match collect_args(lua, nargs) {
+                Ok(a) => a,
+                Err(e) => {
+                    push_lua_error_string(state, &e.to_string());
                     return Err(());
                 }
-                for v in results.iter() {
-                    if let Err(e) = lua.push_value(v) {
-                        push_lua_error_string(state, &e.to_string());
+            };
+
+            // 4. Run the user closure inside catch_unwind when unwinding is enabled
+            //    so a user `panic!` never becomes a nested panic when we then call
+            //    lua_error. Under wasm32 + panic=abort, catch_unwind is a no-op.
+            #[cfg(not(all(target_arch = "wasm32", panic = "abort")))]
+            let outcome: std::thread::Result<Result<MultiValue>> =
+                catch_unwind(AssertUnwindSafe(|| callback(lua, args)));
+            #[cfg(all(target_arch = "wasm32", panic = "abort"))]
+            let outcome: core::result::Result<Result<MultiValue>, ()> = Ok(callback(lua, args));
+
+            match outcome {
+                Ok(Ok(results)) => {
+                    let n = results.len() as c_int;
+                    if lua_checkstack(state, n.max(1)) == 0 {
+                        push_lua_error_string(state, "too many results to return to Lua");
                         return Err(());
                     }
+                    for v in results.iter() {
+                        if let Err(e) = lua.push_value(v) {
+                            push_lua_error_string(state, &e.to_string());
+                            return Err(());
+                        }
+                    }
+                    Ok(n)
                 }
-                Ok(n)
-            }
-            Ok(Err(err)) => {
-                if is_structured(&err) {
-                    push_structured_error(state, err);
-                } else {
-                    push_lua_error_string(state, &err.to_string());
+                Ok(Err(err)) => {
+                    if is_structured(&err) {
+                        push_structured_error(state, err);
+                    } else {
+                        push_lua_error_string(state, &err.to_string());
+                    }
+                    Err(())
                 }
-                Err(())
+                #[cfg(not(all(target_arch = "wasm32", panic = "abort")))]
+                Err(panic_payload) => {
+                    let msg = panic_message(&panic_payload);
+                    push_lua_error_string(state, &format!("rust panic: {msg}"));
+                    Err(())
+                }
+                #[cfg(all(target_arch = "wasm32", panic = "abort"))]
+                Err(()) => Err(()),
             }
-            #[cfg(not(all(target_arch = "wasm32", panic = "abort")))]
-            Err(panic_payload) => {
-                let msg = panic_message(&panic_payload);
-                push_lua_error_string(state, &format!("rust panic: {msg}"));
-                Err(())
-            }
-            #[cfg(all(target_arch = "wasm32", panic = "abort"))]
-            Err(()) => Err(()),
-        }
+        })
     }
 }
 

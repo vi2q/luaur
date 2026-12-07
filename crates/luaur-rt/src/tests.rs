@@ -463,3 +463,74 @@ fn function_environment_and_info_leave_the_stack_as_it_was() {
     assert_eq!(native.info().what, "C");
     assert_eq!(top(), start);
 }
+
+#[test]
+fn stack_foreach_and_calls_preserve_keys_and_stack_balance() {
+    let lua = Lua::new();
+    let top = || unsafe { crate::sys::lua_gettop(lua.state()) };
+    let start = top();
+
+    let tbl = lua.create_table();
+    tbl.raw_set("alpha", 1.0_f64).unwrap();
+    tbl.raw_set(1_i64, 2.0_f64).unwrap();
+    tbl.raw_set(2_i64, 3.0_f64).unwrap();
+    tbl.raw_set("beta", 4.0_f64).unwrap();
+
+    // Mixed numeric and string keys: `String::from_stack` must not call
+    // `lua_tolstring` on number slots, which would corrupt `lua_next`.
+    let mut pairs = Vec::new();
+    tbl.for_each::<String, f64>(|k, v| {
+        pairs.push((k, v));
+        Ok(())
+    })
+    .unwrap();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        pairs,
+        vec![
+            ("1".to_string(), 2.0),
+            ("2".to_string(), 3.0),
+            ("alpha".to_string(), 1.0),
+            ("beta".to_string(), 4.0),
+        ]
+    );
+    assert_eq!(top(), start);
+
+    // Early error inside `for_each` restores stack top.
+    let err = tbl.for_each::<String, f64>(|_, _| Err(Error::runtime("stop")));
+    assert!(err.is_err());
+    assert_eq!(top(), start);
+
+    // `for_each_value` reads sequence part and restores stack on early error.
+    let mut seq = Vec::new();
+    tbl.for_each_value::<String>(|v| {
+        seq.push(v);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seq, vec!["2".to_string(), "3".to_string()]);
+    assert!(tbl
+        .for_each_value::<f64>(|_| Err(Error::runtime("stop")))
+        .is_err());
+    assert_eq!(top(), start);
+
+    // Direct stack callback preserves -0.0 sign bit, rejects invalid UTF-8,
+    // and resets stack on error.
+    let neg_zero = lua
+        .create_function(|_, x: f64| Ok(x.is_sign_negative()))
+        .unwrap();
+    assert!(neg_zero.call::<bool>(-0.0_f64).unwrap());
+    assert!(!neg_zero.call::<bool>(0.0_f64).unwrap());
+
+    let echo = lua.create_function(|_, s: String| Ok(s)).unwrap();
+    assert_eq!(echo.call::<String>("hello").unwrap(), "hello");
+    let bad_bytes = lua.create_string([0xff, 0xfe]);
+    assert!(echo.call::<String>(bad_bytes).is_err());
+
+    let multi = lua
+        .load("return function(t, s) return t, s, {1, 2} end")
+        .eval::<crate::function::Function>()
+        .unwrap();
+    multi.call::<()>((&tbl, "ignored")).unwrap();
+    assert_eq!(top(), start);
+}

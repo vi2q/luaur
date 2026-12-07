@@ -125,7 +125,6 @@ pub(crate) use luaur_vm::macros::lua_upvalueindex::lua_upvalueindex;
 // free of unused-import churn (and byte-identical).
 #[cfg(feature = "async")]
 pub(crate) use luaur_vm::functions::lua_pushinteger::lua_pushinteger;
-#[cfg(feature = "async")]
 pub(crate) use luaur_vm::functions::lua_rawgeti::lua_rawgeti;
 #[cfg(feature = "async")]
 pub(crate) use luaur_vm::functions::lua_tointegerx::lua_tointegerx;

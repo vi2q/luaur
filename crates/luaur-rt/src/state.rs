@@ -92,6 +92,11 @@ impl Drop for LuaInner {
             // the VM as `ud` is used throughout close to free every object), so
             // capture the key now, while the state is still valid.
             let mem_key = unsafe { crate::memory::memory_key(self.state) };
+            let borrowed = unsafe {
+                let raw = (*self.state).userdata as *const LuaInner;
+                (*self.state).userdata = core::ptr::null_mut();
+                raw
+            };
             unsafe {
                 // Reset the active memory category to 0 ("main") before closing.
                 // `Lua::set_memory_category` may have left a non-main category
@@ -100,6 +105,9 @@ impl Drop for LuaInner {
                 // only category 0 is non-empty at shutdown.
                 crate::sys::lua_setmemcat(self.state, 0);
                 lua_close(self.state)
+            }
+            if !borrowed.is_null() {
+                unsafe { drop(XRc::from_raw(borrowed)) };
             }
             // Now the allocator is no longer needed: drop its control block.
             crate::memory::clear_memory(mem_key);
@@ -148,10 +156,7 @@ impl Lua {
             let state = lua_l_newstate();
             assert!(!state.is_null(), "lua_l_newstate returned null");
             lua_l_openlibs(state);
-            Lua {
-                inner: XRc::new(LuaInner::new(state, true)),
-                _not_sync: NOT_SYNC,
-            }
+            Lua::from_owned(state)
         }
     }
 
@@ -163,10 +168,7 @@ impl Lua {
         luaur_common::set_all_flags(true);
         let state = lua_l_newstate();
         assert!(!state.is_null(), "lua_l_newstate returned null");
-        Lua {
-            inner: XRc::new(LuaInner::new(state, true)),
-            _not_sync: NOT_SYNC,
-        }
+        unsafe { Lua::from_owned(state) }
     }
 
     /// Create a new Lua state with the standard library opened, **without** the
@@ -204,12 +206,23 @@ impl Lua {
             if !libs.is_none() {
                 lua_l_openlibs(state);
             }
-            let lua = Lua {
-                inner: XRc::new(LuaInner::new(state, true)),
-                _not_sync: NOT_SYNC,
-            };
+            let lua = Lua::from_owned(state);
             lua.set_catch_rust_panics(options.catch_rust_panics);
             Ok(lua)
+        }
+    }
+
+    /// Construct the owning main-thread `Lua` and cache a separate non-owning
+    /// `LuaInner` on `(*state).userdata` so C/interrupt trampolines avoid
+    /// allocating a fresh `XRc<LuaInner>` on every call without pinning ownership.
+    unsafe fn from_owned(state: *mut lua_State) -> Lua {
+        let borrowed = XRc::new(LuaInner::new(state, false));
+        unsafe {
+            (*state).userdata = XRc::into_raw(borrowed) as *mut core::ffi::c_void;
+        }
+        Lua {
+            inner: XRc::new(LuaInner::new(state, true)),
+            _not_sync: NOT_SYNC,
         }
     }
 
@@ -230,6 +243,26 @@ impl Lua {
             inner: XRc::new(LuaInner::new(state, false)),
             _not_sync: NOT_SYNC,
         }
+    }
+
+    /// Run `f` with a borrowed [`Lua`] for `state`, reusing the main thread's
+    /// cached non-owning handle when present to avoid per-call allocation.
+    ///
+    /// # Safety
+    /// `state` must be a valid `lua_State` for the duration of `f` (and any
+    /// handles cloned from the passed `&Lua`).
+    #[inline]
+    pub(crate) unsafe fn with_borrowed<R>(state: *mut lua_State, f: impl FnOnce(&Lua) -> R) -> R {
+        let raw = unsafe { (*state).userdata as *const LuaInner };
+        if !raw.is_null() {
+            let lua = core::mem::ManuallyDrop::new(Lua {
+                inner: unsafe { XRc::from_raw(raw) },
+                _not_sync: NOT_SYNC,
+            });
+            return f(&lua);
+        }
+        let lua = unsafe { Lua::from_borrowed(state) };
+        f(&lua)
     }
 
     /// Register a value sitting at stack index `idx` in the registry and return
@@ -294,7 +327,7 @@ impl WeakLua {
 // Public, mlua-style construction API.
 // ---------------------------------------------------------------------------
 
-use crate::callback::{create_callback_function, BoxedCallback};
+use crate::callback::{create_stack_callback_function, StackCallback};
 use crate::chunk::Chunk;
 use crate::function::Function;
 use crate::multi::MultiValue;
@@ -441,12 +474,12 @@ impl Lua {
         A: FromLuaMulti,
         R: IntoLuaMulti,
     {
-        let boxed: BoxedCallback = Box::new(move |lua, args| {
-            let a = A::from_lua_multi(args, lua)?;
+        let boxed: StackCallback = Box::new(move |lua, nargs| {
+            let a = unsafe { A::from_stack_multi(0, nargs, lua)? };
             let r = func(lua, a)?;
-            r.into_lua_multi(lua)
+            unsafe { r.push_into_stack_multi(lua) }
         });
-        create_callback_function(self, boxed)
+        create_stack_callback_function(self, boxed)
     }
 
     /// Create a Lua function from a Rust **mutable** closure.
